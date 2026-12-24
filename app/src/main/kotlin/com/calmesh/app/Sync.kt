@@ -31,7 +31,7 @@ class GroupDb(context: Context) : SQLiteOpenHelper(context, "groups.db", null, 1
         for ((cal, m) in members) put(cal, when (m) {
             Member.Dismissed -> JSONObject()
             is Member.Linked -> JSONObject().put("id", m.eventId).putOpt("sync", m.syncId).put("fp", m.fingerprint)
-                .put("ours", m.createdByUs).put("masked", m.masked).putOpt("missing", m.missingSince)
+                .put("ours", m.createdByUs).put("masked", m.masked).putOpt("missing", m.missingSince).put("incomplete", m.incomplete)
         })
     }.toString()
 
@@ -39,7 +39,7 @@ class GroupDb(context: Context) : SQLiteOpenHelper(context, "groups.db", null, 1
         val o = json.getJSONObject(cal)
         if (!o.has("id")) Member.Dismissed else Member.Linked(
             o.getLong("id"), if (o.has("sync")) o.getString("sync") else null, o.getString("fp"),
-            o.getBoolean("ours"), o.getBoolean("masked"), if (o.has("missing")) o.getLong("missing") else null,
+            o.getBoolean("ours"), o.getBoolean("masked"), if (o.has("missing")) o.getLong("missing") else null, o.getBoolean("incomplete"),
         )
     }
 }

@@ -77,11 +77,12 @@ class Planner(
         }
         working.forEach(::index)
 
+        val paired = mutableSetOf<Working>()
         for (cal in active) {
             for (e in snapshots.getValue(cal.key).events) {
                 if (e.inactive || e.id in linked.getValue(cal.key)) continue
                 val looksMasked = cal.hideDetails && e.content.title == BUSY && !e.protected
-                fun vacant(w: Working) = cal.key !in w.live && cal.key !in w.gone && w.members[cal.key] != Member.Dismissed
+                fun vacant(w: Working) = cal.key !in w.live && w.members[cal.key] != Member.Dismissed
                 val exact = byIdentity[e.content.identity]?.firstOrNull(::vacant)
                 val match = exact ?: if (looksMasked) bySlot[e.content.slot]?.firstOrNull(::vacant) else null
                 if (match == null && !upcoming(e)) continue
@@ -89,10 +90,22 @@ class Planner(
                 val before = target.members[cal.key] as? Member.Linked
                 val masked = match != null && exact == null
                 target.live[cal.key] = e
+                target.gone -= cal.key
                 target.members[cal.key] =
                     Member.Linked(e.id, e.syncId, e.content.fingerprint, before?.createdByUs ?: masked, masked)
+                if (match != null) paired += target
                 if (match == null) index(target)
             }
+        }
+        paired.forEach(::markIncomplete)
+    }
+
+    /** After a reinstall, copies still waiting for their changed occurrences are found by what they lack. */
+    private fun markIncomplete(w: Working) {
+        val most = w.live.filterKeys { !w.linked(it).masked }.values.maxByOrNull { it.content.occurrences.size } ?: return
+        for ((cal, e) in w.live) {
+            if (!e.protected && !e.content.occurrences.keys.containsAll(most.content.occurrences.keys))
+                w.members[cal] = w.linked(cal).copy(incomplete = true)
         }
     }
 
@@ -107,15 +120,21 @@ class Planner(
 
         val before = Group(w.group.id, w.members.toMap())
         val full = full(w) ?: return if (w.live.isEmpty()) null else save(w)
-        val changed = active.map { it.key }.filter { it in w.live && w.live.getValue(it).content.fingerprint != w.linked(it).fingerprint }
-        val source = w.live.values.firstOrNull { it.protected }
-            ?: changed.filter { !w.linked(it).masked }.minByOrNull { w.linked(it).createdByUs }?.let(w.live::getValue)
-        val content = source?.content
-            ?: changed.firstOrNull()?.let { full.content.withTimesOf(w.live.getValue(it).content) }
+        fun uploading(cal: String) = w.linked(cal).incomplete && w.live.getValue(cal).syncId == null
+        val changed = active.map { it.key }.filter {
+            it in w.live && !uploading(it) && w.live.getValue(it).content.fingerprint != w.linked(it).fingerprint
+        }
+        fun seen(cal: String) = w.live.getValue(cal).content.let {
+            if (w.linked(cal).incomplete) it.copy(occurrences = full.content.occurrences + it.occurrences) else it
+        }
+        val source = w.live.keys.firstOrNull { w.live.getValue(it).protected }
+            ?: changed.filter { !w.linked(it).masked }.minByOrNull { w.linked(it).createdByUs }
+        val content = source?.let(::seen)
+            ?: changed.firstOrNull()?.let { full.content.withTimesOf(seen(it)) }
             ?: full.content
 
         val writes = mutableListOf<Write>()
-        val canCreate = (source ?: full).let { upcoming(it) }
+        val canCreate = upcoming(source?.let(w.live::getValue) ?: full)
         for (cal in active) {
             val event = w.live[cal.key]
             if (event == null) {
@@ -123,12 +142,13 @@ class Planner(
                     writes += Write.Create(cal.key, content.shownIn(cal, true), cal.hideDetails)
                 continue
             }
+            if (uploading(cal.key)) continue
             val m = w.linked(cal.key)
             val mask = cal.hideDetails && m.createdByUs
             val wanted = content.shownIn(cal, m.createdByUs)
-            if (!event.protected && (changed.isNotEmpty() || mask != m.masked) && wanted.fingerprint != event.content.fingerprint)
+            if (!event.protected && (changed.isNotEmpty() || mask != m.masked || m.incomplete) && wanted.fingerprint != event.content.fingerprint)
                 writes += Write.Update(cal.key, event.id, wanted, mask)
-            w.members[cal.key] = m.copy(fingerprint = event.content.fingerprint, masked = mask)
+            w.members[cal.key] = m.copy(fingerprint = event.content.fingerprint, masked = mask, incomplete = false)
         }
         return save(w, writes, before)
     }
@@ -147,9 +167,10 @@ class Planner(
 
     private fun Working.linked(cal: String) = members.getValue(cal) as Member.Linked
 
-    /** A live event holding the real text, originals first. */
+    /** A live event holding the real text, originals first and unfinished copies last. */
     private fun full(w: Working): Event? =
-        w.live.keys.filter { !w.linked(it).masked }.minByOrNull { w.linked(it).createdByUs }?.let(w.live::getValue)
+        w.live.keys.filter { !w.linked(it).masked }
+            .minWithOrNull(compareBy({ w.linked(it).incomplete }, { w.linked(it).createdByUs }))?.let(w.live::getValue)
 
     private fun Content.shownIn(cal: CalendarConfig, copy: Boolean) = if (copy && cal.hideDetails) masked() else this
 

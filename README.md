@@ -9,6 +9,7 @@ It works on the phone's own calendar database, where Android already keeps every
 - Events from yesterday onwards are copied. Older events are left alone.
 - Repeating events stay repeating, including cancelled and changed occurrences.
 - Events with guests, or that someone else owns, are copied but never edited or deleted, because that could email people. Edits to their copies are undone.
+- In account calendars, a new repeating copy first appears without its cancelled or changed occurrences. They follow once the account has uploaded the series. Android hides most of a series otherwise.
 - A calendar can show its copies as "Busy". This starts on for accounts that are not gmail.com.
 - Copies have no reminders, so each event only rings once.
 - If more than 10 events vanish at once, their copies are kept until you confirm.
@@ -24,7 +25,8 @@ It works on the phone's own calendar database, where Android already keeps every
 ```sh
 gradle testDebugUnitTest                # sync rules, plus 3,000 random histories
 gradle assembleRelease                  # app/build/outputs/apk/release/app-release.apk
-tools/emulator-test.py emulator-5556    # end to end; erases that emulator's calendars
+gradle :testaccount:assembleDebug       # helper that signs a fake account in on the emulator
+tools/emulator-test.py emulator-5556    # end to end, with both APKs installed; erases that emulator's calendars
 ```
 
 `local.properties` must point `sdk.dir` at an Android SDK with platform 35.

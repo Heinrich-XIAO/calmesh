@@ -1,11 +1,13 @@
 package com.calmesh.app
 
+/** [eventId] changes if the event had to be replaced. [complete] is false if changed occurrences must be written later. */
+data class Written(val eventId: Long, val complete: Boolean)
+
 interface EventStore {
     fun snapshot(calendar: String): Snapshot?
     fun read(calendar: String, eventId: Long): Event?
-    fun create(calendar: String, content: Content): Long
-    /** Returns the event's id, which changes if the event had to be replaced. */
-    fun update(calendar: String, eventId: Long, content: Content, mayReplace: Boolean): Long
+    fun create(calendar: String, content: Content): Written
+    fun update(calendar: String, eventId: Long, content: Content, mayReplace: Boolean): Written
     fun delete(calendar: String, eventId: Long)
 }
 
@@ -34,8 +36,8 @@ class Engine(private val events: EventStore, private val groups: GroupStore, pri
                 var progress = step.before
                 for (w in step.writes) when (w) {
                     is Write.Create -> {
-                        val id = events.create(w.calendar, w.content)
-                        after = after!!.with(w.calendar, id, w.masked, createdByUs = true)
+                        val written = events.create(w.calendar, w.content)
+                        after = after!!.with(w.calendar, written, w.masked, createdByUs = true)
                         // Saved before the next write, so a crash here cannot leave an unknown copy behind.
                         progress = progress.copy(members = progress.members + (w.calendar to after.members.getValue(w.calendar)))
                         groups.save(progress)
@@ -43,8 +45,8 @@ class Engine(private val events: EventStore, private val groups: GroupStore, pri
                     }
                     is Write.Update -> {
                         val ours = (after!!.members.getValue(w.calendar) as Member.Linked).createdByUs
-                        val id = events.update(w.calendar, w.eventId, w.content, mayReplace = ours)
-                        after = after.with(w.calendar, id, w.masked, ours)
+                        val written = events.update(w.calendar, w.eventId, w.content, mayReplace = ours)
+                        after = after.with(w.calendar, written, w.masked, ours)
                         updated++
                     }
                     is Write.Delete -> { events.delete(w.calendar, w.eventId); deleted++ }
@@ -73,9 +75,9 @@ class Engine(private val events: EventStore, private val groups: GroupStore, pri
         return n
     }
 
-    private fun Group.with(calendar: String, eventId: Long, masked: Boolean, createdByUs: Boolean): Group {
-        val stored = events.read(calendar, eventId) ?: error("event $eventId is missing right after writing it")
+    private fun Group.with(calendar: String, written: Written, masked: Boolean, createdByUs: Boolean): Group {
+        val stored = events.read(calendar, written.eventId) ?: error("event ${written.eventId} is missing right after writing it")
         return copy(members = members + (calendar to
-            Member.Linked(eventId, stored.syncId, stored.content.fingerprint, createdByUs, masked)))
+            Member.Linked(written.eventId, stored.syncId, stored.content.fingerprint, createdByUs, masked, incomplete = !written.complete)))
     }
 }

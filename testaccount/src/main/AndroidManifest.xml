@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:label="CalMesh test account">
+        <activity android:name=".AddAccount" android:exported="true"/>
+        <service android:name=".Authenticator" android:exported="true">
+            <intent-filter><action android:name="android.accounts.AccountAuthenticator"/></intent-filter>
+            <meta-data android:name="android.accounts.AccountAuthenticator" android:resource="@xml/authenticator"/>
+        </service>
+    </application>
+</manifest>

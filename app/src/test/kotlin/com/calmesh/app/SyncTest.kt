@@ -34,14 +34,24 @@ private class World(vararg names: String, masked: Set<String> = emptySet()) : Ev
     fun userDeletes(cal: String, id: Long) { cals.getValue(cal).remove(id); flagged.getValue(cal) += id }
     fun titles(cal: String) = cals.getValue(cal).values.map { it.content.title }.sorted()
     fun only(cal: String) = cals.getValue(cal).values.single()
-    fun sync(allow: Boolean = false) = engine.sync(config, allow)
+    fun sync(allow: Boolean = false) = engine.sync(config, allow).also { if (online) upload() }
+    var online = true
+    var nextSeries = 0
+    /** An account's own sync gives new events an id. Until then a series cannot hold changed occurrences. */
+    fun upload() = cals.values.forEach { rows -> rows.replaceAll { id, e -> e.copy(syncId = e.syncId ?: "s$id") } }
+    private fun put(cal: String, id: Long, syncId: String?, c: Content): Written {
+        val complete = c.occurrences.isEmpty() || syncId != null
+        val stored = if (complete) c else c.copy(occurrences = emptyMap())
+        cals.getValue(cal)[id] = Event(id, syncId, stored, lastEnd = lastEnd(c))
+        return Written(id, complete)
+    }
     fun settled() { val o = sync(); assertEquals(Outcome(0, 0, 0, 0, emptyList()), o) }
 
     override fun snapshot(calendar: String) = if (calendar in offline) null else
         Snapshot(cals.getValue(calendar).values.toList(), flagged.getValue(calendar).toSet())
     override fun read(calendar: String, eventId: Long) = cals.getValue(calendar)[eventId]
-    override fun create(calendar: String, content: Content): Long { wrote(); return add(calendar, "", c = content) }
-    override fun update(calendar: String, eventId: Long, content: Content, mayReplace: Boolean): Long { wrote(); edit(calendar, eventId) { content }; return eventId }
+    override fun create(calendar: String, content: Content): Written { wrote(); return put(calendar, nextId++, null, content) }
+    override fun update(calendar: String, eventId: Long, content: Content, mayReplace: Boolean): Written { wrote(); return put(calendar, eventId, cals.getValue(calendar).getValue(eventId).syncId, content) }
     override fun delete(calendar: String, eventId: Long) { wrote(); cals.getValue(calendar).remove(eventId) }
     override fun load() = saved.values.toList()
     override fun save(group: Group) { saved[group.id] = group }
@@ -181,6 +191,28 @@ class SyncTest {
         w.settled()
     }
 
+    @Test fun `changed occurrences wait for the series to upload and an unfinished copy never wins`() {
+        val w = four(); val s = w.now + DAY
+        val changes = mapOf(s + DAY to Occurrence(true, "", "", "", 0, 0, false))
+        w.add("school", "", c = Content("Maths", start = s, durationMs = HOUR, rrule = "FREQ=DAILY", occurrences = changes))
+        w.online = false; w.sync(); w.settled()
+        assertTrue(w.only("alt").content.occurrences.isEmpty())
+        w.edit("alt", w.only("alt").id) { it.copy(title = "Further maths") }; w.settled()
+        w.online = true; w.upload(); w.sync()
+        w.cals.values.forEach { assertEquals(changes, it.values.single().content.occurrences) }
+        assertEquals("Further maths", w.only("school").content.title)
+        w.settled()
+    }
+
+    @Test fun `reinstalling while a copy is unfinished still finishes it`() {
+        val w = four(); val s = w.now + DAY
+        w.add("personal", "", c = Content("Club", start = s, durationMs = HOUR, rrule = "FREQ=DAILY",
+            occurrences = mapOf(s + DAY to Occurrence(true, "", "", "", 0, 0, false))))
+        w.online = false; w.sync(); w.saved.clear(); w.sync(); w.online = true; w.upload(); w.sync()
+        w.cals.values.forEach { assertEquals(1, it.values.single().content.occurrences.size) }
+        w.settled()
+    }
+
     @Test fun `turning hiding on and off rewrites copies only`() {
         val w = four(); w.add("samsung", "Gym"); w.add("school", "Maths", w.now + 2 * DAY); w.sync()
         w.config = w.config.map { it.copy(hideDetails = it.key == "alt") }; w.sync()
@@ -201,7 +233,11 @@ class SyncTest {
             val r = Random(seed); val w = four(); val names = w.cals.keys.toList()
             repeat(12) {
                 val cal = names.random(r); val rows = w.cals.getValue(cal)
-                when (r.nextInt(5)) {
+                w.online = r.nextBoolean()
+                when (r.nextInt(6)) {
+                    5 -> { val s = w.now + DAY + r.nextInt(4) * HOUR
+                        w.add(cal, "", c = Content("S${w.nextSeries++}", start = s, durationMs = HOUR, rrule = "FREQ=DAILY",
+                            occurrences = mapOf(s + r.nextInt(3) * DAY to Occurrence(true, "", "", "", 0, 0, false)))) }
                     0, 1 -> w.add(cal, "T${r.nextInt(4)}", w.now + DAY + r.nextInt(4) * HOUR)
                     2 -> rows.keys.randomOrNull(r)?.let { w.edit(cal, it) { c -> c.copy(start = w.now + DAY + r.nextInt(100) * HOUR) } }
                     3 -> rows.keys.randomOrNull(r)?.let { w.userDeletes(cal, it) }
@@ -209,9 +245,10 @@ class SyncTest {
                 }
                 if (r.nextBoolean()) w.sync()
             }
-            repeat(3) { w.sync(true); w.now += Planner.GRACE_MS }
+            w.online = true; w.upload()
+            repeat(4) { w.sync(true); w.now += Planner.GRACE_MS }
             assertEquals("seed $seed", Outcome(0, 0, 0, 0, emptyList()), w.sync())
-            val starts = names.map { n -> w.cals.getValue(n).values.map { it.content.start }.sorted() }
+            val starts = names.map { n -> w.cals.getValue(n).values.map { "${it.content.start} ${it.content.occurrences.keys}" }.sorted() }
             assertEquals("seed $seed", 1, starts.toSet().size)
             assertEquals("seed $seed", 1, (names - "school").map { w.titles(it) }.toSet().size)
         }

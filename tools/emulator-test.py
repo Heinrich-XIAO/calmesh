@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drives the installed app against Android's real calendar provider on an emulator (needs adb root).
 
-Creates four local calendars standing in for Samsung, school, personal and alt, then edits them as a user would.
+Install app and testaccount first. Creates four calendars standing in for Samsung, school, personal and alt, then edits them as a user would.
 WIPES the emulator's calendars. Refuses to run on a physical phone.
 """
 import re, subprocess, sys, time
@@ -9,7 +9,8 @@ import re, subprocess, sys, time
 SERIAL = sys.argv[1] if len(sys.argv) > 1 else "emulator-5556"
 assert SERIAL.startswith("emulator-"), "emulators only"
 C = "content://com.android.calendar"
-SA = "caller_is_syncadapter=true&account_name=%s&account_type=LOCAL"
+TYPE = {"alt": "com.calmesh.test"}  # The testaccount app signs "alt" in. upload() plays its sync.
+def SA(n): return f"caller_is_syncadapter=true&account_name={n}&account_type={TYPE.get(n, 'LOCAL')}"
 HOUR = 3_600_000
 T0 = (int(time.time() * 1000) // 86_400_000 + 2) * 86_400_000 + 9 * HOUR
 
@@ -34,9 +35,10 @@ NAMES = ["samsung", "school", "personal", "alt"]
 def setup():
     sh("am force-stop com.calmesh.app; pm clear com.calmesh.app; pm clear com.android.providers.calendar")
     for perm in ("READ", "WRITE"): sh(f"pm grant com.calmesh.app android.permission.{perm}_CALENDAR")
+    sh("am start -W -n com.calmesh.testaccount/.AddAccount")
     for n in NAMES:
-        insert("/calendars?" + SA % n, account_name=n, account_type="LOCAL", name=n, calendar_displayName=n,
-               calendar_access_level=700, ownerAccount=n + "@x", visible=1, sync_events=1, calendar_timezone="Europe/London")
+        insert("/calendars?" + SA(n), account_name=n, account_type=TYPE.get(n, "LOCAL"), name=n, calendar_displayName=n,
+               calendar_access_level=700, ownerAccount=n, visible=1, sync_events=1, calendar_timezone="Europe/London")
     return {r["name"]: int(r["_id"]) for r in rows("/calendars", ["_id", "name"])}
 
 def event(cal, title, start, **kw):
@@ -51,11 +53,15 @@ def instances(cal):
     return sorted((r["title"], int(r["begin"]), int(r["end"])) for r in
                   rows(f"/instances/when/{a}/{b}", ["title", "begin", "end"], f"calendar_id={IDS[cal]} AND (eventStatus IS NULL OR eventStatus!=2)"))
 
+def upload():
+    for e in rows("/events", ["_id", "_sync_id"], f"calendar_id={IDS['alt']} AND deleted=0"):
+        if e["_sync_id"] == "NULL": update(f"/events/{e['_id']}?" + SA("alt"), _sync_id="g" + e["_id"])
+
 def ui():
     sh("uiautomator dump /sdcard/u.xml >/dev/null 2>&1"); return sh("cat /sdcard/u.xml")
 def tap(label):
     for _ in range(12):
-        m = re.search(r'<node[^>]*text="' + re.escape(label) + r'[^"]*"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', ui())
+        m = re.search(r'<node[^>]*text="' + re.escape(label) + r'"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', ui(), re.I)
         if m:
             x1, y1, x2, y2 = map(int, m.groups()); sh(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}"); return
         time.sleep(1)
@@ -66,7 +72,7 @@ def wait(what, ok, limit=45):
     while time.time() < end:
         if ok(): print("PASS", what, flush=True); return
         time.sleep(0.7)
-    print("FAIL", what); [print(c, *events(c), sep="\n  ") for c in NAMES]; sys.exit(1)
+    print("FAIL", what); [print(c, *instances(c), sep="\n  ") for c in NAMES]; sys.exit(1)
 
 IDS = setup()
 event("samsung", "Gym", T0)
@@ -75,6 +81,7 @@ event("personal", "Holiday", (T0 // 86_400_000 + 5) * 86_400_000, dtend=(T0 // 8
 event("school", "Maths", T0 + 5 * HOUR, duration="P3600S", rrule="FREQ=DAILY;COUNT=10")
 maths = find("school", "Maths")["_id"]
 D = 86_400_000
+update(f"/events/{maths}?" + SA("school"), _sync_id="school-maths")  # as an uploaded series would have
 insert(f"/exception/{maths}", originalInstanceTime=T0 + 5 * HOUR + D, eventStatus=2)
 insert(f"/exception/{maths}", originalInstanceTime=T0 + 5 * HOUR + 2 * D, title="Test", dtstart=T0 + 6 * HOUR + 2 * D, duration="P7200S", eventStatus=1)
 
@@ -82,6 +89,11 @@ sh("input keyevent 224; wm dismiss-keyguard; am start -n com.calmesh.app/.MainAc
 ALL = ["Dentist", "Gym", "Holiday", "Maths"]
 tap("Preview and start"); tap("Start")
 wait("first sync copies everything everywhere", lambda: all(titles(c) == ALL for c in NAMES))
+others = [n for n in NAMES if n != "alt"]
+wait("phone-only calendars have the cancelled and changed occurrences at once",
+     lambda: len(instances("school")) == 12 and all(instances(c) == instances("school") for c in others))
+assert len(instances("alt")) == 13; print("PASS the account copy shows the plain series until it uploads")
+upload()
 wait("every occurrence matches, including the cancelled and changed ones",
      lambda: len(instances("school")) == 12 and all(instances(c) == instances("school") for c in NAMES))
 assert all(e["hasAlarm"] in ("0", "NULL") for c in NAMES for e in events(c)); print("PASS copies have no reminders")
@@ -94,11 +106,11 @@ insert(f"/exception/{m}", originalInstanceTime=T0 + 5 * HOUR + 4 * D, eventStatu
 wait("background: cancelling one occurrence of a copy reaches the original",
      lambda: len(instances("school")) == 11 and all(instances(c) == instances("school") for c in NAMES), 45)
 update(f"/events/{find('school', 'Maths')['_id']}", dtstart=T0 + 7 * HOUR)
-wait("background: moving a series with changed occurrences", lambda: all(instances(c) == instances("school") for c in NAMES), 45)
+wait("background: moving a series with changed occurrences", lambda: upload() or all(instances(c) == instances("school") for c in NAMES), 45)
 event("samsung", "New thing", T0 + 9 * HOUR)
 wait("background: a new event is copied", lambda: all("New thing" in titles(c) for c in NAMES), 45)
 
-time.sleep(8)
+upload(); time.sleep(8)
 snap = lambda: {c: events(c) for c in NAMES}
 before = snap(); time.sleep(12); assert before == snap(); print("PASS settles with no further writes")
 assert all(len(titles(c)) == 5 for c in NAMES); print("PASS no duplicates")

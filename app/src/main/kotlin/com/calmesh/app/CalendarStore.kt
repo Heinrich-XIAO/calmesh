@@ -6,12 +6,13 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.provider.CalendarContract.ACCOUNT_TYPE_LOCAL
 import android.provider.CalendarContract.Attendees
+import android.provider.CalendarContract.CALLER_IS_SYNCADAPTER
 import android.provider.CalendarContract.Calendars
 import android.provider.CalendarContract.Events
 
 private const val GOOGLE = "com.google"
 
-data class PhoneCalendar(val id: Long, val key: String, val name: String, val account: String, val google: Boolean, val primary: Boolean, val owner: String)
+data class PhoneCalendar(val id: Long, val key: String, val name: String, val account: String, val type: String, val google: Boolean, val primary: Boolean, val owner: String)
 
 /** Reads and writes the phone's shared calendar database. Android's own account sync uploads what is written here. */
 class CalendarStore(private val cr: ContentResolver) : EventStore {
@@ -31,7 +32,7 @@ class CalendarStore(private val cr: ContentResolver) : EventStore {
                 // Google purges a calendar's events from the phone when its sync is off. That must not look like deletions.
                 if (google && c.getInt(5) == 0) continue
                 val key = listOf(type, account, owner, if (type == ACCOUNT_TYPE_LOCAL) name else "").joinToString("|")
-                out += PhoneCalendar(c.getLong(0), key, name, account, google, google && owner == account, owner)
+                out += PhoneCalendar(c.getLong(0), key, name, account, type, google, google && owner == account, owner)
             }
         }
         out.distinctBy { it.key }
@@ -124,7 +125,7 @@ class CalendarStore(private val cr: ContentResolver) : EventStore {
         return out
     }
 
-    override fun create(calendar: String, content: Content): Long {
+    override fun create(calendar: String, content: Content): Written {
         val v = values(content).apply {
             put(Events.CALENDAR_ID, byKey.getValue(calendar).id)
             // The original already reminds the user. Reminders on every copy would ring four times.
@@ -132,21 +133,25 @@ class CalendarStore(private val cr: ContentResolver) : EventStore {
         }
         val uri = cr.insert(Events.CONTENT_URI, v) ?: error("could not add an event to $calendar")
         val id = ContentUris.parseId(uri)
+        if (content.occurrences.isEmpty()) return Written(id, true)
+        if (!readyForOccurrences(calendar, id)) return Written(id, false)
         content.occurrences.forEach { (at, o) -> addOccurrence(id, at, o) }
-        return id
+        return Written(id, true)
     }
 
-    override fun update(calendar: String, eventId: Long, content: Content, mayReplace: Boolean): Long {
+    override fun update(calendar: String, eventId: Long, content: Content, mayReplace: Boolean): Written {
         val current = read(calendar, eventId)?.content ?: error("event $eventId is gone")
         val sameSeries = current.start == content.start && current.rrule == content.rrule && current.rdate == content.rdate
         val occurrencesStillFit = current.occurrences.isEmpty() || (sameSeries && content.occurrences.keys.containsAll(current.occurrences.keys))
         if (!occurrencesStillFit && mayReplace) {
             // An occurrence cannot be un-cancelled in place, so the copy is rebuilt.
-            val id = create(calendar, content)
+            val written = create(calendar, content)
             delete(calendar, eventId)
-            return id
+            return written
         }
         write(eventId, values(content))
+        if (content.occurrences.isEmpty()) return Written(eventId, true)
+        if (!readyForOccurrences(calendar, eventId)) return Written(eventId, false)
         for ((at, o) in content.occurrences) {
             if (current.occurrences[at] == o) continue
             val row = occurrenceRow(eventId, at)
@@ -155,7 +160,23 @@ class CalendarStore(private val cr: ContentResolver) : EventStore {
                 if (!o.cancelled) { put(Events.DTEND, o.start + o.durationMs); putNull(Events.DURATION) }
             })
         }
-        return eventId
+        return Written(eventId, true)
+    }
+
+    /**
+     * Android hides most of a series if one occurrence is changed while the series has no sync id. Uploading supplies
+     * the id. Calendars that live only on the phone never upload, so an id is made up for them.
+     */
+    private fun readyForOccurrences(calendar: String, eventId: Long): Boolean {
+        val cal = byKey.getValue(calendar)
+        if (read(calendar, eventId)?.syncId != null) return true
+        if (cal.type != ACCOUNT_TYPE_LOCAL) return false
+        val uri = ContentUris.withAppendedId(Events.CONTENT_URI, eventId).buildUpon()
+            .appendQueryParameter(CALLER_IS_SYNCADAPTER, "true")
+            .appendQueryParameter(Calendars.ACCOUNT_NAME, cal.account)
+            .appendQueryParameter(Calendars.ACCOUNT_TYPE, cal.type).build()
+        cr.update(uri, ContentValues().apply { put(Events._SYNC_ID, "calmesh-$eventId") }, null, null)
+        return true
     }
 
     override fun delete(calendar: String, eventId: Long) {

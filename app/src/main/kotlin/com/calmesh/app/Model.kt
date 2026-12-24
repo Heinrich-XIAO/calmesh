@@ -106,6 +106,8 @@ sealed interface Member {
         val createdByUs: Boolean,
         val masked: Boolean,
         val missingSince: Long? = null,
+        /** Written without its changed occurrences, which must wait until the account has uploaded the series. */
+        val incomplete: Boolean = false,
     ) : Member
 
     /** The user removed this copy of an event that itself lives on. Do not recreate it. */
