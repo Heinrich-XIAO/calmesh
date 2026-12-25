@@ -4,6 +4,12 @@ An Android app that keeps Samsung Calendar and any number of Google calendars in
 
 It works on the phone's own calendar database, where Android already keeps every signed-in account. It needs no Google API key, no server and no admin approval. Android's normal account sync uploads the changes.
 
+## Install
+
+With [Obtainium](https://github.com/ImranR98/Obtainium) on the phone, scan this or open the [add link](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/Heinrich-XIAO/calmesh).
+
+<img src="obtainium-qr.png" width="240" alt="QR code that adds CalMesh to Obtainium">
+
 ## Behaviour
 
 - Events from yesterday onwards are copied. Older events are left alone.
